@@ -492,7 +492,9 @@ class SparkEnv (
   private[spark] lazy val streamingTaskPermitPool: Option[StreamingTaskPermitPool] = {
     if (!SparkContext.isDriver(executorId) &&
         conf.getBoolean("spark.shuffle.streaming.sharedTaskPermits.enabled", false)) {
-      Some(new StreamingTaskPermitPool(math.max(1, conf.get(EXECUTOR_CORES))))
+      val taskCpus = math.max(1, math.ceil(conf.get(CPUS_PER_TASK).toDouble).toInt)
+      val permits = math.max(1, conf.get(EXECUTOR_CORES) / taskCpus)
+      Some(new StreamingTaskPermitPool(permits))
     } else {
       None
     }

@@ -615,7 +615,11 @@ private[spark] class TaskSchedulerImpl(
 
       // check whether the task can be scheduled to the executor base on resource profile.
       val admissionAllowed = if (loanOffer) {
-        pipelinedAdmission.loanLaunchAllowed(taskSet, execId, availableCpus(i))
+        if (pipelinedAdmission.enabled) {
+          pipelinedAdmission.loanLaunchAllowed(taskSet, execId, availableCpus(i))
+        } else {
+          !taskSet.taskSet.isPipelinedShuffleReader && availableCpus(i) >= taskCpus
+        }
       } else {
         pipelinedAdmission.launchAllowed(taskSet, execId, availableCpus(i))
       }
@@ -730,25 +734,68 @@ private[spark] class TaskSchedulerImpl(
   private[spark] def parkedLoanAllowance(
       executorId: String,
       taskIds: Seq[Long]): (Int, Set[Int]) = synchronized {
-    if (!pipelinedAdmission.enabled || executorsPendingDecommission.contains(executorId)) {
-      return (0, Set.empty)
+    val (_, stages, validIds) = parkedLoanAllowanceWithCpus(executorId, taskIds)
+    (validIds.size, stages)
+  }
+
+  private[spark] def parkedLoanAllowanceWithCpus(
+      executorId: String,
+      taskIds: Seq[Long]): (BigDecimal, Set[Int], Seq[Long]) = synchronized {
+    if (executorsPendingDecommission.contains(executorId)) {
+      return (BigDecimal(0), Set.empty, Seq.empty)
     }
-    var count = 0
+    var cpus = BigDecimal(0)
     val stages = scala.collection.mutable.HashSet.empty[Int]
-    taskIds.distinct.foreach { taskId =>
-      if (taskIdToExecutorId.get(taskId).contains(executorId)) {
-        val manager = taskIdToTaskSetManager.get(taskId)
-        if (manager != null && manager.isActiveForScheduling &&
-            pipelinedAdmission.admitted(manager.stageId)) {
-          val groupStages = pipelinedAdmission.loanStages(manager.stageId)
-          if (groupStages.nonEmpty) {
-            count += 1
-            stages ++= groupStages
+    val validDonors = new ArrayBuffer[Long]()
+    if (pipelinedAdmission.enabled) {
+      taskIds.distinct.foreach { taskId =>
+        if (taskIdToExecutorId.get(taskId).contains(executorId)) {
+          val manager = taskIdToTaskSetManager.get(taskId)
+          if (manager != null && manager.isActiveForScheduling &&
+              pipelinedAdmission.admitted(manager.stageId)) {
+            val groupStages = pipelinedAdmission.loanStages(manager.stageId)
+            if (groupStages.nonEmpty) {
+              val rp = sc.resourceProfileManager.resourceProfileFromId(
+                manager.taskSet.resourceProfileId)
+              val profileCpus = ResourceProfile.getTaskCpusOrDefaultForProfile(rp, conf)
+              cpus += StreamingShuffleTaskResources.taskCpus(conf, manager.taskSet, profileCpus)
+              stages ++= groupStages
+              validDonors += taskId
+            }
           }
         }
       }
+    } else {
+      val readerShuffles = scala.collection.mutable.HashSet.empty[Int]
+      taskIds.distinct.foreach { taskId =>
+        if (taskIdToExecutorId.get(taskId).contains(executorId)) {
+          val manager = taskIdToTaskSetManager.get(taskId)
+          if (manager != null && manager.isActiveForScheduling &&
+              manager.taskSet.isPipelinedShuffleReader) {
+            val rp = sc.resourceProfileManager.resourceProfileFromId(
+              manager.taskSet.resourceProfileId)
+            val profileCpus = ResourceProfile.getTaskCpusOrDefaultForProfile(rp, conf)
+            cpus += StreamingShuffleTaskResources.taskCpus(conf, manager.taskSet, profileCpus)
+            readerShuffles ++= manager.taskSet.pipelinedReaderShuffleIds
+            validDonors += taskId
+          }
+        }
+      }
+      if (validDonors.nonEmpty) {
+        val activeNonReaders = rootPool.getSortedTaskSetQueue.toSeq.filter { ts =>
+          ts.isActiveForScheduling && !ts.taskSet.isPipelinedShuffleReader && !ts.isBarrier
+        }
+        val directProducers = activeNonReaders.filter { ts =>
+          ts.taskSet.shuffleId.exists(readerShuffles.contains)
+        }
+        if (directProducers.nonEmpty) {
+          directProducers.foreach(ts => stages += ts.stageId)
+        } else {
+          activeNonReaders.foreach(ts => stages += ts.stageId)
+        }
+      }
     }
-    (count, stages.toSet)
+    (cpus, stages.toSet, validDonors.toSeq)
   }
 
   /** Return unlaunched ready-start reader slots on `executorId` eligible for producer loans. */
@@ -769,7 +816,7 @@ private[spark] class TaskSchedulerImpl(
   private[spark] def resourceOffersForLoan(
       offers: IndexedSeq[WorkerOffer],
       allowedStageIds: Set[Int]): Seq[Seq[TaskDescription]] = synchronized {
-    if (offers.isEmpty || allowedStageIds.isEmpty || !pipelinedAdmission.enabled) {
+    if (offers.isEmpty || allowedStageIds.isEmpty) {
       return Seq.empty
     }
     val tasks = offers.map(o => new ArrayBuffer[TaskDescription](o.cores.toInt.max(1)))
@@ -777,12 +824,17 @@ private[spark] class TaskSchedulerImpl(
     val availableCpus = offers.map(_.cores).toArray
     val eligible = rootPool.getSortedTaskSetQueue.toSeq.filter { ts =>
       ts.isActiveForScheduling && !ts.taskSet.isPipelinedShuffleReader && !ts.isBarrier &&
-        (allowedStageIds.contains(ts.stageId) ||
+        (!pipelinedAdmission.enabled ||
+          allowedStageIds.contains(ts.stageId) ||
           pipelinedAdmission.admitted(ts.stageId) ||
           (!pipelinedAdmission.contains(ts.stageId) &&
             !ts.taskSet.pipelinedGroupAdmissionRequired))
     }
-    val ordered = pipelinedAdmission.orderWithinGroups(eligible)
+    val ordered = if (pipelinedAdmission.enabled) {
+      pipelinedAdmission.orderWithinGroups(eligible)
+    } else {
+      eligible
+    }
     val sortedTaskSets =
       ordered.filter(ts => allowedStageIds.contains(ts.stageId)) ++
         ordered.filter(ts => !allowedStageIds.contains(ts.stageId) &&

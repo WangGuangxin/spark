@@ -34,7 +34,7 @@ import org.apache.spark.internal.LogKeys
 import org.apache.spark.internal.LogKeys._
 import org.apache.spark.internal.config._
 import org.apache.spark.internal.config.Network._
-import org.apache.spark.resource.{CpuAmount, ResourceProfile}
+import org.apache.spark.resource.{CpuAmount, ResourceAmountUtils, ResourceProfile}
 import org.apache.spark.rpc._
 import org.apache.spark.scheduler._
 import org.apache.spark.scheduler.cluster.CoarseGrainedClusterMessages._
@@ -168,7 +168,12 @@ class CoarseGrainedSchedulerBackend(protected val scheduler: TaskSchedulerImpl, 
     private val parkedOffersEnabled =
       conf.getBoolean("spark.shuffle.streaming.parkedOffers.enabled", false)
     private val parkedLoans = new HashMap[String, BigDecimal]()
-    private val loanedTasks = new HashMap[Long, (String, BigDecimal)]()
+    private val parkedLoanResources =
+      new HashMap[String, HashMap[String, HashMap[String, Long]]]()
+    private val normalTaskResources =
+      new HashMap[Long, (String, Map[String, Map[String, Long]])]()
+    private val loanedTasks =
+      new HashMap[Long, (String, BigDecimal, Map[String, Map[String, Long]])]()
 
     override def onStart(): Unit = {
       // Periodically revive offers to allow delay scheduling to work
@@ -186,16 +191,29 @@ class CoarseGrainedSchedulerBackend(protected val scheduler: TaskSchedulerImpl, 
           executorDataMap.get(executorId) match {
             case Some(executorInfo) =>
               loanedTasks.remove(taskId) match {
-                case Some((loanExec, loanCpus)) if loanExec == executorId =>
+                case Some((loanExec, loanCpus, loanRes)) if loanExec == executorId =>
                   val rem = parkedLoans.getOrElse(executorId, BigDecimal(0)) - loanCpus
                   if (rem > 0) parkedLoans(executorId) = rem else parkedLoans.remove(executorId)
+                  parkedLoanResources.get(executorId).foreach { resMap =>
+                    loanRes.foreach { case (rName, addrMap) =>
+                      resMap.get(rName).foreach { loanedAddrs =>
+                        addrMap.foreach { case (addr, amt) =>
+                          val left = loanedAddrs.getOrElse(addr, 0L) - amt
+                          if (left > 0L) loanedAddrs(addr) = left else loanedAddrs.remove(addr)
+                        }
+                        if (loanedAddrs.isEmpty) resMap.remove(rName)
+                      }
+                    }
+                    if (resMap.isEmpty) parkedLoanResources.remove(executorId)
+                  }
                 case _ =>
+                  normalTaskResources.remove(taskId)
                   executorInfo.freeCores += taskCpus
-              }
-              resources.foreach { case (rName, addressAmount) =>
-                executorInfo.resourcesInfo.get(rName).foreach { r =>
-                  r.release(addressAmount)
-                }
+                  resources.foreach { case (rName, addressAmount) =>
+                    executorInfo.resourcesInfo.get(rName).foreach { r =>
+                      r.release(addressAmount)
+                    }
+                  }
               }
               makeOffers(executorId)
             case None =>
@@ -477,25 +495,64 @@ class CoarseGrainedSchedulerBackend(protected val scheduler: TaskSchedulerImpl, 
       }
     }
 
+    private def buildLoanResources(
+        executorId: String,
+        executorData: ExecutorData,
+        validDonorIds: Seq[Long]): ExecutorResourcesAmounts = {
+      if (executorData.resourcesInfo.isEmpty) {
+        ExecutorResourcesAmounts.empty
+      } else {
+        val donorHeld = new HashMap[String, HashMap[String, Long]]()
+        validDonorIds.foreach { tid =>
+          normalTaskResources.get(tid).foreach { case (exec, resMap) if exec == executorId =>
+            resMap.foreach { case (rName, addrMap) =>
+              val dst = donorHeld.getOrElseUpdate(rName, new HashMap[String, Long]())
+              addrMap.foreach { case (addr, amt) =>
+                dst(addr) = dst.getOrElse(addr, 0L) + amt
+              }
+            }
+          }
+        }
+        val alreadyLoaned = parkedLoanResources.get(executorId)
+        val merged = executorData.resourcesInfo.map { case (rName, rInfo) =>
+          val loanedAddrs = alreadyLoaned.flatMap(_.get(rName))
+          val heldAddrs = donorHeld.get(rName)
+          val addrs = rInfo.resourcesAmounts.map { case (addr, avail) =>
+            val held = heldAddrs.flatMap(_.get(addr)).getOrElse(0L)
+            val loaned = loanedAddrs.flatMap(_.get(addr)).getOrElse(0L)
+            val cap = math.max(0L, ResourceAmountUtils.ONE_ENTIRE_RESOURCE - loaned)
+            val effective = math.min(cap, math.max(0L, avail + held - loaned))
+            addr -> effective
+          }
+          rName -> addrs
+        }
+        new ExecutorResourcesAmounts(merged)
+      }
+    }
+
     private def makeLoanOffers(executorId: String, parkedTaskIds: Seq[Long]): Unit = {
       val taskDescs = withLock {
         if (isExecutorActive(executorId)) {
           val executorData = executorDataMap(executorId)
-          val (validParked, parkedStages) = if (parkedTaskIds.nonEmpty) {
-            scheduler.parkedLoanAllowance(executorId, parkedTaskIds)
+          val (validParkedCpus, parkedStages, validDonorIds) = if (parkedTaskIds.nonEmpty) {
+            scheduler.parkedLoanAllowanceWithCpus(executorId, parkedTaskIds)
           } else {
-            (0, Set.empty[Int])
+            (BigDecimal(0), Set.empty[Int], Seq.empty[Long])
           }
           val (unlaunchedReady, readyStages) = scheduler.readyStartLoanAllowance(executorId)
           val allowedStages = parkedStages ++ readyStages
+          val rp = scheduler.sc.resourceProfileManager.resourceProfileFromId(
+            executorData.resourceProfileId)
+          val profileTaskCpus = ResourceProfile.getTaskCpusOrDefaultForProfile(rp, conf)
+          val readyLoanCpus = BigDecimal(unlaunchedReady) * profileTaskCpus
           val currentLoans = parkedLoans.getOrElse(executorId, BigDecimal(0))
           val normalRunning = BigDecimal(executorData.totalCores) - executorData.freeCores
-          val maxActive = BigDecimal(executorData.totalCores + validParked)
+          val maxActive = BigDecimal(executorData.totalCores) + validParkedCpus
           val headroom = maxActive - normalRunning - currentLoans
-          val maxLoan = BigDecimal(math.min(validParked + unlaunchedReady, executorData.totalCores))
+          val maxLoan = (validParkedCpus + readyLoanCpus).min(BigDecimal(executorData.totalCores))
           val extra = (maxLoan - currentLoans).min(headroom)
-          if (extra >= BigDecimal(1) && allowedStages.nonEmpty) {
-            val resources = ExecutorResourcesAmounts(executorData.resourcesInfo)
+          if (extra >= profileTaskCpus && allowedStages.nonEmpty) {
+            val resources = buildLoanResources(executorId, executorData, validDonorIds)
             val offer = WorkerOffer(
               executorId,
               executorData.executorHost,
@@ -538,14 +595,27 @@ class CoarseGrainedSchedulerBackend(protected val scheduler: TaskSchedulerImpl, 
           // Do resources allocation here. The allocated resources will get released after the task
           // finishes.
           if (isLoan) {
-            loanedTasks(task.taskId) = (task.executorId, task.cpus)
+            loanedTasks(task.taskId) = (task.executorId, task.cpus, task.resources)
             parkedLoans(task.executorId) =
               parkedLoans.getOrElse(task.executorId, BigDecimal(0)) + task.cpus
+            if (task.resources.nonEmpty) {
+              val resMap = parkedLoanResources.getOrElseUpdate(
+                task.executorId, new HashMap[String, HashMap[String, Long]]())
+              task.resources.foreach { case (rName, addressAmounts) =>
+                val addrMap = resMap.getOrElseUpdate(rName, new HashMap[String, Long]())
+                addressAmounts.foreach { case (addr, amt) =>
+                  addrMap(addr) = addrMap.getOrElse(addr, 0L) + amt
+                }
+              }
+            }
           } else {
             executorData.freeCores -= task.cpus
-          }
-          task.resources.foreach { case (rName, addressAmounts) =>
-            executorData.resourcesInfo(rName).acquire(addressAmounts)
+            task.resources.foreach { case (rName, addressAmounts) =>
+              executorData.resourcesInfo(rName).acquire(addressAmounts)
+            }
+            if (parkedOffersEnabled && task.resources.nonEmpty) {
+              normalTaskResources(task.taskId) = (task.executorId, task.resources)
+            }
           }
           logDebug(s"Launching task ${task.taskId} on executor id: ${task.executorId} hostname: " +
             s"${executorData.executorHost}.")
@@ -566,7 +636,9 @@ class CoarseGrainedSchedulerBackend(protected val scheduler: TaskSchedulerImpl, 
             addressToExecutorId -= executorInfo.executorAddress
             executorDataMap -= executorId
             parkedLoans -= executorId
+            parkedLoanResources -= executorId
             loanedTasks.filterInPlace((_, v) => v._1 != executorId)
+            normalTaskResources.filterInPlace((_, v) => v._1 != executorId)
             executorsPendingLossReason -= executorId
             val killedByDriver = executorsPendingToRemove.remove(executorId).getOrElse(false)
             val decommissionInfoOpt = executorsPendingDecommission.remove(executorId)
