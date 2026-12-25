@@ -534,4 +534,42 @@ class ExecutorResourcesAmountsSuite extends SparkFunSuite with ExecutorResourceU
     assert(e1.getMessage.contains("Try to release an address that is not assigned"))
   }
 
+  test("assignAddressesCustomResources scales fractional resources for pipelined readers") {
+    val executorsInfo = Map(
+      "gpu" -> new ExecutorResourceInfo("gpu", Seq("0"))
+    )
+    val available = ExecutorResourcesAmounts(executorsInfo)
+    val treqs = new TaskResourceRequests().resource("gpu", 0.0625)
+    val rp = new ResourceProfileBuilder().require(treqs).build()
+
+    // Simulate 32 pipelined reader tasks at scale 0.05 (0.1 / 2.0 CPUs) + 14 full producers.
+    val readerAllocs = (0 until 32).map { _ =>
+      val assigned = available.assignAddressesCustomResources(rp, 0.05)
+      assert(assigned.isDefined)
+      available.acquire(assigned.get)
+      assigned.get
+    }
+    val producerAllocs = (0 until 14).map { _ =>
+      val assigned = available.assignAddressesCustomResources(rp, 1.0)
+      assert(assigned.isDefined)
+      available.acquire(assigned.get)
+      assigned.get
+    }
+    // 32 * 0.003125 + 14 * 0.0625 = 0.10 + 0.875 = 0.975 -> 15th producer (0.0625) must fail.
+    assert(available.assignAddressesCustomResources(rp, 1.0).isEmpty)
+
+    // Release all allocations and verify zero resource drift.
+    readerAllocs.foreach(available.release)
+    producerAllocs.foreach(available.release)
+    assert(compareMaps(available.availableResources("gpu"), Map("0" -> 1.0)))
+
+    // Whole-GPU requests (amount >= 1.0) must not be scaled.
+    val exclusiveRp = new ResourceProfileBuilder()
+      .require(new TaskResourceRequests().resource("gpu", 1.0))
+      .build()
+    val exclusiveAssigned = available.assignAddressesCustomResources(exclusiveRp, 0.05)
+    assert(exclusiveAssigned.isDefined)
+    assert(exclusiveAssigned.get("gpu")("0") === ResourceAmountUtils.ONE_ENTIRE_RESOURCE)
+  }
+
 }

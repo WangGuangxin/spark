@@ -142,6 +142,12 @@ private[spark] class ExecutorResourcesAmounts(
    */
   def assignAddressesCustomResources(taskSetProf: ResourceProfile):
       Option[Map[String, Map[String, Long]]] = {
+    assignAddressesCustomResources(taskSetProf, 1.0)
+  }
+
+  def assignAddressesCustomResources(
+      taskSetProf: ResourceProfile,
+      fractionalResourceScale: Double): Option[Map[String, Map[String, Long]]] = {
     // only look at the resource other than cpus
     val tsResources = taskSetProf.getCustomTaskResources()
     if (tsResources.isEmpty) {
@@ -174,7 +180,14 @@ private[spark] class ExecutorResourcesAmounts(
               }
             }
           } else if (taskAmount > 0.0) { // 0 < task.amount < 1.0
-            val internalTaskAmount = ResourceAmountUtils.toInternalResource(taskAmount)
+            val scaledAmount =
+              if (fractionalResourceScale > 0.0 && fractionalResourceScale < 1.0) {
+                taskAmount * fractionalResourceScale
+              } else {
+                taskAmount
+              }
+            val internalTaskAmount =
+              math.max(1L, ResourceAmountUtils.toInternalResource(scaledAmount))
             for (address <- addresses if taskAmount > 0) {
               if (addressesAmountMap(address) >= internalTaskAmount) {
                 // Assign the part of the address.

@@ -24,6 +24,7 @@ import org.apache.spark.scheduler.TaskSet
 private[spark] object StreamingShuffleTaskResources {
   private val ReaderTaskCpus = "spark.shuffle.streaming.reader.taskCpus"
   private val ReaderProducerTaskCpus = "spark.shuffle.streaming.readerProducer.taskCpus"
+  private val ReaderScaleCustomResources = "spark.shuffle.streaming.reader.scaleCustomResources"
 
   def taskCpus(conf: SparkConf, taskSet: TaskSet, default: BigDecimal): BigDecimal = {
     val key = if (taskSet.isPipelinedShuffleReader && taskSet.isPipelinedShuffleProducer) {
@@ -40,5 +41,20 @@ private[spark] object StreamingShuffleTaskResources {
         }
       }
     }.getOrElse(default)
+  }
+
+  def customResourceScale(
+      conf: SparkConf,
+      taskSet: TaskSet,
+      taskCpus: BigDecimal,
+      profileTaskCpus: BigDecimal): Double = {
+    if (taskSet.isPipelinedShuffleReader &&
+        profileTaskCpus.signum > 0 &&
+        taskCpus < profileTaskCpus &&
+        conf.getBoolean(ReaderScaleCustomResources, true)) {
+      (taskCpus / profileTaskCpus).toDouble
+    } else {
+      1.0
+    }
   }
 }

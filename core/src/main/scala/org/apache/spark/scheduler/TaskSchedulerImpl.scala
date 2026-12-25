@@ -703,7 +703,10 @@ private[spark] class TaskSchedulerImpl(
     // whether spark.task.cpus is fractional (e.g. 0.2).
     if (availCpus < taskCpus) return None
     // only look at the resource other than cpus
-    availWorkerResources.assignAddressesCustomResources(taskSetProf)
+    val profileTaskCpus = ResourceProfile.getTaskCpusOrDefaultForProfile(taskSetProf, conf)
+    val resScale = StreamingShuffleTaskResources.customResourceScale(
+      conf, taskSet.taskSet, taskCpus, profileTaskCpus)
+    availWorkerResources.assignAddressesCustomResources(taskSetProf, resScale)
   }
 
   private def minTaskLocality(
