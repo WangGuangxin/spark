@@ -294,6 +294,27 @@ private[spark] class TaskSchedulerImpl(
     counts.getOrElse(executorId, 0)
   }
 
+  private val pipelinedReaderSpreadEnabled =
+    conf.getBoolean("spark.shuffle.streaming.groupAdmission.balanceReaders", true)
+  private val pipelinedReaderSpreadAgingMs =
+    conf.get(config.STREAMING_SHUFFLE_GROUP_RESERVATION_DELAY)
+  private val readerFirstOfferTime = new java.util.WeakHashMap[TaskSetManager, java.lang.Long]()
+  private val assignedByExecutor =
+    new java.util.WeakHashMap[TaskSetManager, ((Int, Int, Int), Map[String, Int])]()
+  private def assignedOnExecutor(manager: TaskSetManager, executorId: String): Int = {
+    val key = (manager.taskInfos.size, manager.runningTasksSet.size, manager.numCompletedTasks)
+    val cached = assignedByExecutor.get(manager)
+    val counts = if (cached != null && cached._1 == key) cached._2 else {
+      val c = manager.taskInfos.valuesIterator
+        .filter(ti => ti.running || ti.successful)
+        .map(_.executorId)
+        .toSeq.groupBy(identity).view.mapValues(_.size).toMap
+      assignedByExecutor.put(manager, (key, c))
+      c
+    }
+    counts.getOrElse(executorId, 0)
+  }
+
   private lazy val pipelinedScheduling = new StreamingShuffleSchedulingPolicy(
     conf, abortTimer, () => backend.reviveOffers(), Some(pipelinedAdmission))
 
@@ -606,6 +627,31 @@ private[spark] class TaskSchedulerImpl(
     val profileTaskCpus = ResourceProfile.getTaskCpusOrDefaultForProfile(taskSetProf, conf)
     val taskCpus = StreamingShuffleTaskResources.taskCpus(
       conf, taskSet.taskSet, profileTaskCpus)
+    val maxReadersPerExec =
+      if (pipelinedReaderSpreadEnabled &&
+          !pipelinedAdmission.enabled &&
+          taskSet.taskSet.isPipelinedShuffleReader &&
+          taskCpus < profileTaskCpus) {
+        val now = clock.getTimeMillis()
+        val firstSeen = readerFirstOfferTime.computeIfAbsent(taskSet, _ => now)
+        if (now - firstSeen < pipelinedReaderSpreadAgingMs) {
+          val activeExecs = executorIdToRunningTaskIds.keysIterator.count { e =>
+            !executorsPendingDecommission.contains(e) &&
+              !healthTrackerOpt.exists { t =>
+                t.isExecutorExcluded(e) || t.isNodeExcluded(executorIdToHost(e))
+              }
+          }
+          if (activeExecs > 1) {
+            math.max(1, math.ceil(taskSet.numTasks.toDouble / activeExecs).toInt)
+          } else {
+            Int.MaxValue
+          }
+        } else {
+          Int.MaxValue
+        }
+      } else {
+        Int.MaxValue
+      }
     // nodes and executors that are excluded for the entire application have already been
     // filtered out by this point
     for (i <- shuffledOffers.indices) {
@@ -624,6 +670,8 @@ private[spark] class TaskSchedulerImpl(
         pipelinedAdmission.launchAllowed(taskSet, execId, availableCpus(i))
       }
       if (admissionAllowed &&
+          (maxReadersPerExec == Int.MaxValue ||
+            assignedOnExecutor(taskSet, execId) < maxReadersPerExec) &&
           pipelinedScheduling.elasticProducerLaunchAllowed(taskSet, soleActivePureProducer) &&
           (loanOffer || readerReserveCpus <= 0 ||
             availableCpus.sum - taskCpus >= readerReserveCpus) &&

@@ -432,7 +432,7 @@ private[spark] class StreamingShuffleGroupAdmission(
     // readers, and reserving greedily on whichever executors happen to be free piles a stage
     // onto a few of them; those readers then share a few cores and become the stage's tail.
     // Keep unplaced readers pending instead, so the reservation accumulates as executors free.
-    val receivers = math.max(1, offers.count(o => receiveExecutors(o.executorId)))
+    val receivers = math.max(1, receiveExecutors.size)
     val stageOnExecutor = mutable.HashMap.empty[(Int, String), Int] ++=
       group.slots.groupBy(s => (s.stageId, s.executorId)).view.mapValues(_.size)
     def readerCap(stage: PipelinedStageAdmission): Int =
